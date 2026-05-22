@@ -1,4 +1,4 @@
-const DEFAULT_PORT = 18792
+const DEFAULT_RELAY_URL = 'wss://relay.artificeia.mx'
 
 const BADGE = {
   on: { text: 'ON', color: '#FF5A36' },
@@ -23,9 +23,6 @@ const tabBySession = new Map()
 /** @type {Map<string, number>} */
 const childSessionToTab = new Map()
 
-/** @type {Map<number, {resolve:(v:any)=>void, reject:(e:Error)=>void}>} */
-const pending = new Map()
-
 // ===== FIX #1 & #2: Auto-reconnect state =====
 let reconnectAttempt = 0
 let reconnectTimer = null
@@ -38,12 +35,21 @@ function nowStack() {
   }
 }
 
-async function getRelayPort() {
-  const stored = await chrome.storage.local.get(['relayPort'])
-  const raw = stored.relayPort
-  const n = Number.parseInt(String(raw || ''), 10)
-  if (!Number.isFinite(n) || n <= 0 || n > 65535) return DEFAULT_PORT
-  return n
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
+
+async function getRelayUrl() {
+  const stored = await chrome.storage.local.get(['relayUrl'])
+  const raw = String(stored.relayUrl || '').trim()
+  if (!raw) return DEFAULT_RELAY_URL
+  try {
+    const parsed = new URL(raw)
+    const isWss = parsed.protocol === 'wss:'
+    const isLoopbackWs = parsed.protocol === 'ws:' && LOOPBACK_HOSTS.has(parsed.hostname)
+    if (!isWss && !isLoopbackWs) throw new Error('invalid scheme')
+    return raw
+  } catch {
+    throw new Error(`Invalid relay URL in storage (use wss:// for remote or ws://127.0.0.1 for local): ${raw}`)
+  }
 }
 
 async function getGatewayToken() {
@@ -64,19 +70,8 @@ async function ensureRelayConnection() {
   if (relayConnectPromise) return await relayConnectPromise
 
   relayConnectPromise = (async () => {
-    const port = await getRelayPort()
+    const relayUrl = await getRelayUrl()
     const gatewayToken = await getGatewayToken()
-    const httpBase = `http://127.0.0.1:${port}`
-    const wsUrl = gatewayToken
-      ? `ws://127.0.0.1:${port}/extension?token=${encodeURIComponent(gatewayToken)}`
-      : `ws://127.0.0.1:${port}/extension`
-
-    // Fast preflight: is the relay server up?
-    try {
-      await fetch(`${httpBase}/`, { method: 'HEAD', signal: AbortSignal.timeout(2000) })
-    } catch (err) {
-      throw new Error(`Relay server not reachable at ${httpBase} (${String(err)})`)
-    }
 
     if (!gatewayToken) {
       throw new Error(
@@ -84,21 +79,59 @@ async function ensureRelayConnection() {
       )
     }
 
-    const ws = new WebSocket(wsUrl)
+    // Close any lingering socket before opening a new one
+    if (relayWs && relayWs.readyState !== WebSocket.CLOSED) {
+      const stale = relayWs
+      stale.onclose = null
+      stale.onerror = null
+      try { stale.close() } catch {}
+    }
+    relayWs = null
+
+    const ws = new WebSocket(relayUrl)
     relayWs = ws
 
     await new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error('WebSocket connect timeout')), 5000)
+      const t = setTimeout(() => {
+        ws.close()
+        reject(new Error('WebSocket connect timeout'))
+      }, 10000)
       let connected = false
       ws.onopen = () => {
-        clearTimeout(t)
         connected = true
-        // Install permanent handlers immediately on connect (before resolve)
-        // to close the race window where WS could drop between resolve and handler install
-        ws.onmessage = (event) => void onRelayMessage(String(event.data || ''))
-        ws.onclose = () => onRelayClosed('closed')
-        ws.onerror = () => onRelayClosed('error')
-        resolve()
+        // Send auth handshake — token never travels in the URL
+        ws.send(JSON.stringify({ method: 'auth', token: gatewayToken, version: 1 }))
+        // Temporary handlers for the auth phase
+        ws.onclose = (ev) => {
+          clearTimeout(t)
+          reject(new Error(`Closed during auth (${ev.code} ${ev.reason || 'no reason'})`))
+        }
+        ws.onerror = () => {
+          clearTimeout(t)
+          reject(new Error('Error during auth'))
+        }
+        ws.onmessage = (event) => {
+          let msg
+          try { msg = JSON.parse(String(event.data || '')) } catch { msg = null }
+          if (!msg || msg.method !== 'auth') {
+            clearTimeout(t)
+            ws.close()
+            reject(new Error('Unexpected message during auth'))
+            return
+          }
+          if (!msg.ok) {
+            clearTimeout(t)
+            ws.close()
+            reject(new Error(`Auth rejected: ${msg.error || 'unknown'}`))
+            return
+          }
+          clearTimeout(t)
+          // Auth confirmed — install permanent handlers
+          ws.onmessage = (event) => void onRelayMessage(String(event.data || ''))
+          ws.onclose = () => onRelayClosed('closed')
+          ws.onerror = () => onRelayClosed('error')
+          resolve()
+        }
       }
       ws.onerror = () => {
         clearTimeout(t)
@@ -134,10 +167,6 @@ async function ensureRelayConnection() {
 // ===== FIX #1: DON'T detach debugger sessions on WS drop =====
 function onRelayClosed(reason) {
   relayWs = null
-  for (const [id, p] of pending.entries()) {
-    pending.delete(id)
-    p.reject(new Error(`Relay disconnected (${reason})`))
-  }
 
   // Keep debugger attached — only update badge to show disconnected state.
   // When we reconnect, we'll re-announce existing sessions.
@@ -146,7 +175,7 @@ function onRelayClosed(reason) {
       setBadge(tabId, 'connecting')
       void chrome.action.setTitle({
         tabId,
-        title: 'OpenClaw Browser Relay: reconnecting…',
+        title: 'Artífice Connect: reconnecting…',
       })
     }
   }
@@ -161,12 +190,12 @@ function scheduleReconnect() {
   if (reconnectTimer) return // already scheduled
   const delay = Math.min(1000 * Math.pow(2, reconnectAttempt), 30000) + Math.random() * 500
   reconnectAttempt++
-  console.log(`[OpenClaw Relay] Scheduling reconnect attempt ${reconnectAttempt} in ${Math.round(delay)}ms`)
+  console.log(`[Artífice Relay] Scheduling reconnect attempt ${reconnectAttempt} in ${Math.round(delay)}ms`)
 
   reconnectTimer = setTimeout(async () => {
     try {
       await ensureRelayConnection()
-      console.log('[OpenClaw Relay] Reconnected successfully')
+      console.log('[Artífice Relay] Reconnected successfully')
 
       // Re-announce all still-attached tabs
       for (const [tabId, tab] of tabs.entries()) {
@@ -205,17 +234,17 @@ function scheduleReconnect() {
             setBadge(tabId, 'on')
             void chrome.action.setTitle({
               tabId,
-              title: 'OpenClaw Browser Relay: attached (click to detach)',
+              title: 'Artífice Connect: attached (click to detach)',
             })
-            console.log(`[OpenClaw Relay] Re-announced tab ${tabId} (session: ${tab.sessionId})`)
+            console.log(`[Artífice Relay] Re-announced tab ${tabId} (session: ${tab.sessionId})`)
           } catch (err) {
-            console.warn(`[OpenClaw Relay] Failed to re-announce tab ${tabId}:`, err)
+            console.warn(`[Artífice Relay] Failed to re-announce tab ${tabId}:`, err)
             cleanupTab(tabId)
           }
         }
       }
     } catch (err) {
-      console.log(`[OpenClaw Relay] Reconnect failed: ${err instanceof Error ? err.message : err}`)
+      console.log(`[Artífice Relay] Reconnect failed: ${err instanceof Error ? err.message : err}`)
       reconnectTimer = null
       scheduleReconnect()
       return
@@ -258,17 +287,28 @@ async function restoreState() {
           returnByValue: true,
         })
       } catch {
-        console.log(`[OpenClaw Relay] Tab ${tabId} debugger lost — attempting re-attach`)
+        console.log(`[Artífice Relay] Tab ${tabId} debugger lost — attempting re-attach`)
         try {
           await chrome.debugger.attach({ tabId }, '1.3')
           await chrome.debugger.sendCommand({ tabId }, 'Runtime.enable')
           await chrome.debugger.sendCommand({ tabId }, 'Network.enable')
-          console.log(`[OpenClaw Relay] Tab ${tabId} re-attached successfully`)
+          console.log(`[Artífice Relay] Tab ${tabId} re-attached successfully`)
         } catch (reattachErr) {
-          console.warn(`[OpenClaw Relay] Tab ${tabId} re-attach failed:`, reattachErr)
+          console.warn(`[Artífice Relay] Tab ${tabId} re-attach failed:`, reattachErr)
           setBadge(tabId, 'off')
           continue
         }
+      }
+
+      // Verify the tab still holds the same target — Chrome reuses tab IDs
+      const info = /** @type {any} */ (
+        await chrome.debugger.sendCommand({ tabId }, 'Target.getTargetInfo').catch(() => null)
+      )
+      const currentTargetId = String(info?.targetInfo?.targetId || '').trim()
+      if (targetId && currentTargetId && currentTargetId !== targetId) {
+        console.warn(`[Artífice Relay] Tab ${tabId} targetId changed (${targetId} → ${currentTargetId}) — dropping stale session`)
+        await chrome.debugger.detach({ tabId }).catch(() => {})
+        continue
       }
 
       tabs.set(tabId, { state: 'connected', sessionId, targetId, attachOrder })
@@ -278,7 +318,7 @@ async function restoreState() {
     }
 
     if (restored > 0) {
-      console.log(`[OpenClaw Relay] Restored ${restored} tab(s) from session storage`)
+      console.log(`[Artífice Relay] Restored ${restored} tab(s) from session storage`)
 
       if (!debuggerListenersInstalled) {
         debuggerListenersInstalled = true
@@ -306,7 +346,7 @@ async function restoreState() {
                 },
               })
             } catch (err) {
-              console.warn(`[OpenClaw Relay] restoreState: failed to re-announce tab ${tabId}:`, err)
+              console.warn(`[Artífice Relay] restoreState: failed to re-announce tab ${tabId}:`, err)
               cleanupTab(tabId)
             }
           }
@@ -317,7 +357,7 @@ async function restoreState() {
       return true
     }
   } catch (err) {
-    console.warn('[OpenClaw Relay] Failed to restore state:', err)
+    console.warn('[Artífice Relay] Failed to restore state:', err)
   }
   return false
 }
@@ -352,19 +392,6 @@ async function maybeOpenHelpOnce() {
   }
 }
 
-function requestFromRelay(command) {
-  const id = command.id
-  return new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject })
-    try {
-      sendToRelay(command)
-    } catch (err) {
-      pending.delete(id)
-      reject(err instanceof Error ? err : new Error(String(err)))
-    }
-  })
-}
-
 async function onRelayMessage(text) {
   /** @type {any} */
   let msg
@@ -383,21 +410,12 @@ async function onRelayMessage(text) {
     return
   }
 
-  if (msg && typeof msg.id === 'number' && (msg.result !== undefined || msg.error !== undefined)) {
-    const p = pending.get(msg.id)
-    if (!p) return
-    pending.delete(msg.id)
-    if (msg.error) p.reject(new Error(String(msg.error)))
-    else p.resolve(msg.result)
-    return
-  }
-
   if (msg && typeof msg.id === 'number' && msg.method === 'forwardCDPCommand') {
     try {
       const result = await handleForwardCdpCommand(msg)
       sendToRelay({ id: msg.id, result })
     } catch (err) {
-      sendToRelay({ id: msg.id, error: err instanceof Error ? err.message : String(err) })
+      try { sendToRelay({ id: msg.id, error: err instanceof Error ? err.message : String(err) }) } catch { /* WS closed */ }
     }
   }
 }
@@ -429,28 +447,30 @@ async function attachTab(tabId, opts = {}) {
     throw new Error('Target.getTargetInfo returned no targetId')
   }
 
-  const sessionId = `cb-tab-${nextSession++}`
   const attachOrder = nextSession
+  const sessionId = `cb-tab-${nextSession++}`
 
   tabs.set(tabId, { state: 'connected', sessionId, targetId, attachOrder })
   tabBySession.set(sessionId, tabId)
   void chrome.action.setTitle({
     tabId,
-    title: 'OpenClaw Browser Relay: attached (click to detach)',
+    title: 'Artífice Connect: attached (click to detach)',
   })
 
   if (!opts.skipAttachedEvent) {
-    sendToRelay({
-      method: 'forwardCDPEvent',
-      params: {
-        method: 'Target.attachedToTarget',
+    try {
+      sendToRelay({
+        method: 'forwardCDPEvent',
         params: {
-          sessionId,
-          targetInfo: { ...targetInfo, attached: true },
-          waitingForDebugger: false,
+          method: 'Target.attachedToTarget',
+          params: {
+            sessionId,
+            targetInfo: { ...targetInfo, attached: true },
+            waitingForDebugger: false,
+          },
         },
-      },
-    })
+      })
+    } catch { /* WS closed — reconnect will re-announce */ }
   }
 
   setBadge(tabId, 'on')
@@ -493,7 +513,7 @@ async function detachTab(tabId, reason) {
   setBadge(tabId, 'off')
   void chrome.action.setTitle({
     tabId,
-    title: 'OpenClaw Browser Relay (click to attach/detach)',
+    title: 'Artífice Connect (click to attach/detach)',
   })
 
   // ===== FIX #3: Persist state after detach =====
@@ -515,7 +535,7 @@ async function connectOrToggleForActiveTab() {
   setBadge(tabId, 'connecting')
   void chrome.action.setTitle({
     tabId,
-    title: 'OpenClaw Browser Relay: connecting to local relay…',
+    title: 'Artífice Connect: connecting to local relay…',
   })
 
   try {
@@ -526,7 +546,7 @@ async function connectOrToggleForActiveTab() {
     setBadge(tabId, 'error')
     void chrome.action.setTitle({
       tabId,
-      title: 'OpenClaw Browser Relay: relay not running (open options for setup)',
+      title: 'Artífice Connect: relay not running (open options for setup)',
     })
     void maybeOpenHelpOnce()
     const message = err instanceof Error ? err.message : String(err)
@@ -540,18 +560,20 @@ async function handleForwardCdpCommand(msg) {
   const sessionId = typeof msg?.params?.sessionId === 'string' ? msg.params.sessionId : undefined
 
   const bySession = sessionId ? getTabBySessionId(sessionId) : null
+  if (sessionId && !bySession) throw new Error(`Unknown sessionId: ${sessionId}`)
   const targetId = typeof params?.targetId === 'string' ? params.targetId : undefined
   const tabId =
     bySession?.tabId ||
     (targetId ? getTabByTargetId(targetId) : null) ||
     (() => {
+      const connected = []
       for (const [id, tab] of tabs.entries()) {
-        if (tab.state === 'connected') return id
+        if (tab.state === 'connected') connected.push(id)
       }
-      return null
+      return connected.length === 1 ? connected[0] : null
     })()
 
-  if (!tabId) throw new Error(`No attached tab for method ${method}`)
+  if (!tabId) throw new Error(`No attached tab for method ${method}${tabs.size > 1 ? ' — provide sessionId' : ''}`)
 
   /** @type {chrome.debugger.DebuggerSession} */
   const debuggee = { tabId }
@@ -567,7 +589,13 @@ async function handleForwardCdpCommand(msg) {
   }
 
   if (method === 'Target.createTarget') {
-    const url = typeof params?.url === 'string' ? params.url : 'about:blank'
+    const rawUrl = typeof params?.url === 'string' ? params.url : 'about:blank'
+    let parsedUrl
+    try { parsedUrl = new URL(rawUrl) } catch { throw new Error(`Invalid URL: ${rawUrl}`) }
+    if (!['http:', 'https:', 'about:'].includes(parsedUrl.protocol)) {
+      throw new Error(`URL scheme not allowed: ${parsedUrl.protocol}`)
+    }
+    const url = rawUrl
     const tab = await chrome.tabs.create({ url, active: false })
     if (!tab.id) throw new Error('Failed to create tab')
     await new Promise((r) => setTimeout(r, 100))
@@ -647,7 +675,7 @@ function onDebuggerDetach(source, reason) {
   if (reason === 'target_closed') {
     const tab = tabs.get(tabId)
     if (tab?.state === 'connected') {
-      console.log(`[OpenClaw Relay] Tab ${tabId} detached (navigation) — will re-attach`)
+      console.log(`[Artífice Relay] Tab ${tabId} detached (navigation) — will re-attach`)
       tab.state = 'pending_reattach'
       setBadge(tabId, 'connecting')
       // Wait for navigation to settle, then re-attach
@@ -665,7 +693,7 @@ async function reattachAfterNavigation(tabId) {
 
   const chromeTab = await chrome.tabs.get(tabId).catch(() => null)
   if (!chromeTab) {
-    console.log(`[OpenClaw Relay] Tab ${tabId} gone after navigation — cleaning up`)
+    console.log(`[Artífice Relay] Tab ${tabId} gone after navigation — cleaning up`)
     cleanupTab(tabId)
     return
   }
@@ -704,31 +732,31 @@ async function reattachAfterNavigation(tabId) {
       setBadge(tabId, 'on')
       void chrome.action.setTitle({
         tabId,
-        title: 'OpenClaw Browser Relay: attached (click to detach)',
+        title: 'Artífice Connect: attached (click to detach)',
       })
       void persistState()
-      console.log(`[OpenClaw Relay] Tab ${tabId} re-attached after navigation (attempt ${attempt + 1})`)
+      console.log(`[Artífice Relay] Tab ${tabId} re-attached after navigation (attempt ${attempt + 1})`)
       return
     } catch (err) {
-      console.log(`[OpenClaw Relay] Tab ${tabId} re-attach attempt ${attempt + 1} failed: ${err}`)
+      console.log(`[Artífice Relay] Tab ${tabId} re-attach attempt ${attempt + 1} failed: ${err}`)
       if (attempt < 2) await new Promise((r) => setTimeout(r, 1000))
     }
   }
 
-  console.warn(`[OpenClaw Relay] Tab ${tabId} re-attach failed after 3 attempts — giving up`)
+  console.warn(`[Artífice Relay] Tab ${tabId} re-attach failed after 3 attempts — giving up`)
   cleanupTab(tabId)
 }
 
 // ===== FIX #4: Tab lifecycle cleanup =====
 chrome.tabs.onRemoved.addListener((tabId) => {
   if (!tabs.has(tabId)) return
-  console.log(`[OpenClaw Relay] Tab ${tabId} closed — cleaning up`)
+  console.log(`[Artífice Relay] Tab ${tabId} closed — cleaning up`)
   void detachTab(tabId, 'tab_closed')
 })
 
 chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
   if (!tabs.has(removedTabId)) return
-  console.log(`[OpenClaw Relay] Tab ${removedTabId} replaced by ${addedTabId} — cleaning up`)
+  console.log(`[Artífice Relay] Tab ${removedTabId} replaced by ${addedTabId} — cleaning up`)
   void detachTab(removedTabId, 'tab_replaced')
 })
 
@@ -744,7 +772,7 @@ chrome.alarms.create('relay-keepalive', { periodInMinutes: 4 })
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name !== 'relay-keepalive') return
   if (tabs.size === 0) return
-  console.log(`[OpenClaw Relay] Keepalive ping — ${tabs.size} tab(s) attached`)
+  console.log(`[Artífice Relay] Keepalive ping — ${tabs.size} tab(s) attached`)
 
   for (const [tabId, tab] of tabs.entries()) {
     if (tab.state !== 'connected') continue
@@ -754,7 +782,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
         returnByValue: true,
       })
     } catch {
-      console.warn(`[OpenClaw Relay] Keepalive: tab ${tabId} debugger lost — cleaning up`)
+      console.warn(`[Artífice Relay] Keepalive: tab ${tabId} debugger lost — cleaning up`)
       cleanupTab(tabId)
     }
   }
@@ -763,6 +791,6 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
 // ===== FIX #3: Restore state on service worker startup =====
 void restoreState().then((restored) => {
   if (restored) {
-    console.log('[OpenClaw Relay] Service worker restarted — state restored from session storage')
+    console.log('[Artífice Relay] Service worker restarted — state restored from session storage')
   }
 })
